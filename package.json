@@ -6,10 +6,12 @@
     "dev": "next dev --turbopack",
     "build": "next build --turbopack",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test": "node --experimental-strip-types --import ./tests/resolve-ts.mjs --test tests/*.test.ts"
   },
   "dependencies": {
     "@yorkie-js/react": "^0.6.29",
+    "@yorkie-js/sdk": "^0.6.29",
     "next": "15.5.3",
     "react": "19.1.0",
     "react-dom": "19.1.0"
