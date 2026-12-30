@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import yorkie, { type Text as YorkieText } from '@yorkie-js/sdk';
 import {
+  clampEditToMaxLength,
   computeMinimalEdit,
+  truncateSurrogateSafe,
   transformSelectionByOp,
   transformSelectionByOps,
   transformEditRangeByOps,
@@ -12,6 +14,7 @@ import {
   type SelectionRange,
   type TextEditOp,
 } from '../src/lib/text-sync';
+import { aggregateLobbyRooms, EMPTY_ROOM_GRACE_MS, LOBBY_DOC_KEY } from '../src/lib/limits';
 import { CollabUndoManager } from '../src/lib/undo-manager';
 
 function applyEdit(text: string, from: number, to: number, inserted: string): string {
@@ -325,7 +328,126 @@ test('getLineAndColumn and docKey helpers', () => {
   assert.equal(isValidDocKey('team-notes_2026.1'), true);
   assert.equal(isValidDocKey('has spaces'), false);
   assert.equal(isValidDocKey('한글키'), false);
+  assert.equal(isValidDocKey(LOBBY_DOC_KEY), false);
   assert.equal(sanitizeDocKey('  My Team Notes!  '), 'My-Team-Notes');
+  assert.equal(sanitizeDocKey(LOBBY_DOC_KEY), '');
+});
+
+test('truncateSurrogateSafe and clampEditToMaxLength enforce max document length safely', () => {
+  // Fits within limit
+  assert.deepEqual(clampEditToMaxLength(5, 5, 5, ' world', 20), {
+    inserted: ' world',
+    truncated: false,
+  });
+
+  // Partial truncation at exact character boundary
+  assert.deepEqual(clampEditToMaxLength(8, 8, 8, '12345', 10), {
+    inserted: '12',
+    truncated: true,
+  });
+
+  // Replacement frees deleted characters before computing remaining capacity
+  assert.deepEqual(clampEditToMaxLength(10, 4, 8, 'ABCDEF', 10), {
+    inserted: 'ABCD',
+    truncated: true,
+  });
+
+  // Pure deletion is always allowed even if concurrent edits momentarily exceeded maxLength
+  assert.deepEqual(clampEditToMaxLength(15, 2, 7, '', 10), {
+    inserted: '',
+    truncated: false,
+  });
+
+  // Never leaves an orphaned UTF-16 high surrogate when truncating an emoji at the boundary
+  // '😀' is 2 UTF-16 code units; with 1 unit remaining, it must truncate to '' rather than half-emoji
+  const emojiCut = clampEditToMaxLength(9, 9, 9, '😀가', 10);
+  assert.deepEqual(emojiCut, { inserted: '', truncated: true });
+
+  // With 2 units remaining, the full emoji fits cleanly
+  const emojiFits = clampEditToMaxLength(8, 8, 8, '😀가', 10);
+  assert.deepEqual(emojiFits, { inserted: '😀', truncated: true });
+
+  assert.deepEqual(truncateSurrogateSafe('안녕😀세계', 3), {
+    text: '안녕',
+    truncated: true,
+  });
+  assert.deepEqual(truncateSurrogateSafe('안녕😀세계', 4), {
+    text: '안녕😀',
+    truncated: true,
+  });
+});
+
+test('aggregateLobbyRooms separates live open rooms, saved rooms, and stale empty rooms', () => {
+  const now = 100_000;
+  const rooms = {
+    'sprint-notes': {
+      key: 'sprint-notes',
+      createdAt: 50_000,
+      updatedAt: 95_000,
+      charCount: 420,
+    },
+    'saved-memo': {
+      key: 'saved-memo',
+      createdAt: 40_000,
+      updatedAt: 90_000,
+      charCount: 128,
+    },
+    'abandoned-empty': {
+      key: 'abandoned-empty',
+      createdAt: 10_000,
+      updatedAt: now - EMPTY_ROOM_GRACE_MS - 1000,
+      charCount: 0,
+    },
+  };
+
+  const presences = [
+    {
+      clientID: 'c1',
+      presence: { roomKey: 'sprint-notes', name: '빠른 여우', color: '#4f46e5', joinedAt: 80_000 },
+    },
+    {
+      clientID: 'c2',
+      presence: {
+        roomKey: 'sprint-notes',
+        name: '차분한 수달',
+        color: '#059669',
+        joinedAt: 85_000,
+      },
+    },
+    {
+      clientID: 'c3',
+      presence: {
+        roomKey: 'ephemeral-live',
+        name: '명랑한 판다',
+        color: '#e11d48',
+        joinedAt: 99_000,
+      },
+    },
+    {
+      clientID: 'lobby-viewer',
+      presence: { roomKey: null, name: '구경꾼', color: '#0891b2', joinedAt: 99_500 },
+    },
+  ];
+
+  const summary = aggregateLobbyRooms(rooms, presences, now);
+
+  assert.deepEqual(
+    summary.openRooms.map((r) => ({ key: r.key, activeCount: r.activeCount })),
+    [
+      { key: 'sprint-notes', activeCount: 2 },
+      { key: 'ephemeral-live', activeCount: 1 },
+    ],
+  );
+  assert.deepEqual(
+    summary.savedRooms.map((r) => r.key),
+    ['saved-memo'],
+  );
+  assert.deepEqual(Array.from(summary.trackedKeys).sort(), [
+    'ephemeral-live',
+    'saved-memo',
+    'sprint-notes',
+  ]);
+  assert.deepEqual(summary.staleEmptyKeys, ['abandoned-empty']);
 });
 
 test('Multi-session randomized stress test: 4 concurrent sessions converge with valid cursors', () => {
