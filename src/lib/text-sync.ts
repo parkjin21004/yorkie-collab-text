@@ -1,3 +1,5 @@
+import { LOBBY_DOC_KEY } from './limits';
+
 export type SelectionDirection = 'forward' | 'backward' | 'none';
 
 export interface SelectionRange {
@@ -247,19 +249,69 @@ export function getLineAndColumn(text: string, index: number): { line: number; c
 }
 
 /**
+ * Truncates `text` to at most `maxLength` UTF-16 code units without ever leaving an orphaned
+ * high surrogate at the end (protecting emoji and astral characters).
+ */
+export function truncateSurrogateSafe(
+  text: string,
+  maxLength: number,
+): { text: string; truncated: boolean } {
+  const safeMax = Math.max(0, Math.floor(maxLength));
+  if (text.length <= safeMax) {
+    return { text, truncated: false };
+  }
+  let end = safeMax;
+  if (end > 0 && isHighSurrogate(text.charCodeAt(end - 1))) {
+    end--;
+  }
+  return { text: text.slice(0, end), truncated: true };
+}
+
+/**
+ * Clamps a candidate replacement `(from, to, inserted)` on a string of `baseLength` so that
+ * the resulting document length never exceeds `maxLength` (except pure deletions, which are
+ * always allowed even if concurrent edits temporarily exceeded `maxLength`).
+ */
+export function clampEditToMaxLength(
+  baseLength: number,
+  from: number,
+  to: number,
+  inserted: string,
+  maxLength: number,
+): { inserted: string; truncated: boolean } {
+  if (inserted.length === 0) {
+    return { inserted: '', truncated: false };
+  }
+  const safeBase = Math.max(0, baseLength);
+  const safeFrom = clamp(from, 0, safeBase);
+  const safeTo = clamp(to, safeFrom, safeBase);
+  const deletedLen = safeTo - safeFrom;
+  const remainingLen = safeBase - deletedLen;
+  const allowedInsertLen = Math.max(0, Math.floor(maxLength) - remainingLen);
+
+  if (inserted.length <= allowedInsertLen) {
+    return { inserted, truncated: false };
+  }
+
+  const sliced = truncateSurrogateSafe(inserted, allowedInsertLen);
+  return { inserted: sliced.text, truncated: true };
+}
+
+/**
  * Validates whether a document key is safe and accepted by Yorkie servers.
  * Yorkie document keys allow URL-safe slug characters (alphanumeric, `.`, `_`, `~`, `-`) up to 120 chars.
  */
 export const DOC_KEY_PATTERN = /^[a-zA-Z0-9._~-]{1,120}$/;
 
 export function isValidDocKey(key: string): boolean {
-  return DOC_KEY_PATTERN.test(key);
+  return key !== LOBBY_DOC_KEY && DOC_KEY_PATTERN.test(key);
 }
 
 export function sanitizeDocKey(input: string): string {
-  return input
+  const cleaned = input
     .trim()
     .replace(/\s+/g, '-')
     .replace(/[^a-zA-Z0-9._~-]/g, '')
     .slice(0, 120);
+  return cleaned === LOBBY_DOC_KEY ? '' : cleaned;
 }

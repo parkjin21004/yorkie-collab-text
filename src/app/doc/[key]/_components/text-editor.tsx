@@ -1,9 +1,13 @@
 'use client';
 
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { StreamConnectionStatus } from '@yorkie-js/sdk';
 import { useYorkieCollab } from '@/hooks/use-yorkie-collab';
+import { DEFAULT_MAX_DOC_COUNT, DEFAULT_MAX_DOC_LENGTH } from '@/lib/limits';
 import {
+  clampEditToMaxLength,
   clampSelection,
   computeMinimalEdit,
   getLineAndColumn,
@@ -18,6 +22,7 @@ import { CollabUndoManager } from '@/lib/undo-manager';
 import {
   getOrCreateSessionIdentity,
   recordRecentDoc,
+  removeRecentDoc,
   saveSessionIdentity,
   type UserIdentity,
 } from '@/lib/user-identity';
@@ -29,6 +34,8 @@ interface TextEditorProps {
   docKey: string;
   apiKey: string;
   rpcAddr: string;
+  maxDocCount?: number;
+  maxDocLength?: number;
 }
 
 interface EditorMetrics {
@@ -39,6 +46,8 @@ interface EditorMetrics {
   column: number;
   selectedLength: number;
 }
+
+type ActivePopover = 'none' | 'participants' | 'menu';
 
 function readTextareaSelection(ta: HTMLTextAreaElement): SelectionRange {
   const start = ta.selectionStart ?? 0;
@@ -68,14 +77,29 @@ function computeMetrics(text: string, selection: SelectionRange): EditorMetrics 
   };
 }
 
-export default function TextEditor({ docKey, apiKey, rpcAddr }: TextEditorProps) {
+export default function TextEditor({
+  docKey,
+  apiKey,
+  rpcAddr,
+  maxDocCount = DEFAULT_MAX_DOC_COUNT,
+  maxDocLength = DEFAULT_MAX_DOC_LENGTH,
+}: TextEditorProps) {
+  const router = useRouter();
   const [identity, setIdentity] = useState<UserIdentity>({
     name: '편집자',
     color: '#4f46e5',
   });
-  const [editingName, setEditingName] = useState(false);
-  const [nameDraft, setNameDraft] = useState('');
+  const [nameDraft, setNameDraft] = useState('편집자');
+  const [copiedUrl, setCopiedUrl] = useState(false);
   const [copiedText, setCopiedText] = useState(false);
+  const [activePopover, setActivePopover] = useState<ActivePopover>('none');
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [limitToast, setLimitToast] = useState<string | null>(null);
+
+  const toolbarPopoverRef = useRef<HTMLDivElement | null>(null);
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   const {
     doc,
@@ -85,16 +109,83 @@ export default function TextEditor({ docKey, apiKey, rpcAddr }: TextEditorProps)
     syncStatus,
     loading,
     error,
+    roomLimitExceeded,
+    isRemoved,
     retry,
     updatePresenceIdentity,
-  } = useYorkieCollab({ docKey, apiKey, rpcAddr, identity });
+    reportRoomCharCount,
+    deleteDocument,
+  } = useYorkieCollab({
+    docKey,
+    apiKey,
+    rpcAddr,
+    identity,
+    maxDocCount,
+    maxDocLength,
+  });
 
   // Hydrate per-tab session identity on mount to avoid SSR hydration mismatches
   useEffect(() => {
     const loaded = getOrCreateSessionIdentity();
     setIdentity(loaded);
+    setNameDraft(loaded.name);
     updatePresenceIdentity(loaded);
   }, [updatePresenceIdentity]);
+
+  // Close popovers on outside click or Escape key
+  useEffect(() => {
+    if (activePopover === 'none') {
+      setConfirmingDelete(false);
+      return;
+    }
+
+    const handlePointerDown = (e: MouseEvent | TouchEvent) => {
+      const container = toolbarPopoverRef.current;
+      if (container && !container.contains(e.target as Node)) {
+        setActivePopover('none');
+      }
+    };
+
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setActivePopover('none');
+      }
+    };
+
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('touchstart', handlePointerDown);
+    document.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('touchstart', handlePointerDown);
+      document.removeEventListener('keydown', handleEscape);
+    };
+  }, [activePopover]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const showLimitNotice = useCallback(
+    (customMessage?: string) => {
+      setLimitToast(
+        customMessage ??
+          `문서 최대 길이(${maxDocLength.toLocaleString()}자)에 도달해 초과분은 입력되지 않았어요.`,
+      );
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      toastTimerRef.current = window.setTimeout(() => {
+        setLimitToast(null);
+        toastTimerRef.current = null;
+      }, 3200);
+    },
+    [maxDocLength],
+  );
 
   // Uncontrolled DOM textarea and authoritative sync refs
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -130,10 +221,12 @@ export default function TextEditor({ docKey, apiKey, rpcAddr }: TextEditorProps)
   const [canRedo, setCanRedo] = useState(false);
   const [scrollVersion, setScrollVersion] = useState(0);
 
-  // Record this document in recent docs list
+  // Record this document in recent docs list ONLY once admitted (not when blocked by room cap)
   useEffect(() => {
-    recordRecentDoc(docKey);
-  }, [docKey]);
+    if (doc && !roomLimitExceeded && !isRemoved) {
+      recordRecentDoc(docKey);
+    }
+  }, [doc, docKey, roomLimitExceeded, isRemoved]);
 
   // Sync UI state derived from text & selection without controlling textarea.value
   const refreshUiState = useCallback((text: string, selection: SelectionRange) => {
@@ -321,7 +414,7 @@ export default function TextEditor({ docKey, apiKey, rpcAddr }: TextEditorProps)
     };
   }, [doc, applyRemoteTextToDom, refreshUiState]);
 
-  // Commit a local non-IME edit from textarea.value to Yorkie CRDT Text
+  // Commit a local non-IME edit from textarea.value to Yorkie CRDT Text (enforcing maxDocLength)
   const commitLocalInput = useCallback(
     (ta: HTMLTextAreaElement) => {
       if (!doc) return;
@@ -341,14 +434,49 @@ export default function TextEditor({ docKey, apiKey, rpcAddr }: TextEditorProps)
         return;
       }
 
+      const clampedEdit = clampEditToMaxLength(
+        prev.length,
+        edit.from,
+        edit.to,
+        edit.inserted,
+        maxDocLength,
+      );
+
+      if (clampedEdit.truncated) {
+        showLimitNotice();
+      }
+
+      // Pure insertion blocked completely because document is already at maxDocLength
+      if (clampedEdit.inserted.length === 0 && edit.from === edit.to) {
+        const revertSel: SelectionRange = { start: edit.from, end: edit.from, direction: 'none' };
+        const scrollTop = ta.scrollTop;
+        const scrollLeft = ta.scrollLeft;
+        ta.value = prev;
+        if (document.activeElement === ta) {
+          ta.setSelectionRange(revertSel.start, revertSel.end, 'none');
+        }
+        ta.scrollTop = scrollTop;
+        ta.scrollLeft = scrollLeft;
+        selectionRef.current = revertSel;
+        refreshUiState(prev, revertSel);
+        return;
+      }
+
       const deleted = prev.slice(edit.from, edit.to);
+      const effectiveSelection: SelectionRange = clampedEdit.truncated
+        ? {
+            start: edit.from + clampedEdit.inserted.length,
+            end: edit.from + clampedEdit.inserted.length,
+            direction: 'none',
+          }
+        : selection;
 
       doc.update((root, presence) => {
         if (!root.content || typeof root.content.edit !== 'function') {
           return;
         }
-        root.content.edit(edit.from, edit.to, edit.inserted);
-        const safeSel = clampSelection(selection, root.content.length);
+        root.content.edit(edit.from, edit.to, clampedEdit.inserted);
+        const safeSel = clampSelection(effectiveSelection, root.content.length);
         presence.set({
           selection: root.content.indexRangeToPosRange([safeSel.start, safeSel.end]),
           selectionDirection: safeSel.direction,
@@ -356,13 +484,95 @@ export default function TextEditor({ docKey, apiKey, rpcAddr }: TextEditorProps)
       });
 
       const syncedText = doc.getRoot().content?.toString() ?? curr;
-      lastSyncedTextRef.current = syncedText;
-      lastPresenceSelectionKeyRef.current = `${selection.start}:${selection.end}:${selection.direction}:${syncedText.length}`;
+      const finalSel = clampSelection(effectiveSelection, syncedText.length);
 
-      undoManagerRef.current.recordLocalEdit(edit.from, edit.to, deleted, edit.inserted);
-      refreshUiState(syncedText, selection);
+      if (ta.value !== syncedText) {
+        const scrollTop = ta.scrollTop;
+        const scrollLeft = ta.scrollLeft;
+        ta.value = syncedText;
+        if (document.activeElement === ta) {
+          ta.setSelectionRange(finalSel.start, finalSel.end, finalSel.direction);
+        }
+        ta.scrollTop = scrollTop;
+        ta.scrollLeft = scrollLeft;
+      }
+
+      lastSyncedTextRef.current = syncedText;
+      selectionRef.current = finalSel;
+      lastPresenceSelectionKeyRef.current = `${finalSel.start}:${finalSel.end}:${finalSel.direction}:${syncedText.length}`;
+
+      undoManagerRef.current.recordLocalEdit(edit.from, edit.to, deleted, clampedEdit.inserted);
+      reportRoomCharCount(syncedText.length);
+      refreshUiState(syncedText, finalSel);
     },
-    [doc, refreshUiState],
+    [doc, maxDocLength, refreshUiState, reportRoomCharCount, showLimitNotice],
+  );
+
+  // Intercept oversized pastes before putting huge megabyte strings into the DOM
+  const handlePaste = useCallback(
+    (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+      if (!doc || isComposingRef.current) return;
+      const rawPasted = e.clipboardData?.getData('text');
+      if (!rawPasted) return;
+
+      const ta = e.currentTarget;
+      if (ta.value !== lastSyncedTextRef.current) {
+        commitLocalInput(ta);
+      }
+
+      const base = lastSyncedTextRef.current;
+      const sel = readTextareaSelection(ta);
+      const pasted = rawPasted.replace(/\r\n?/g, '\n');
+
+      const clamped = clampEditToMaxLength(base.length, sel.start, sel.end, pasted, maxDocLength);
+
+      if (!clamped.truncated) {
+        // Fits within maxDocLength -> allow native paste + onInput flow
+        return;
+      }
+
+      e.preventDefault();
+      showLimitNotice();
+
+      if (clamped.inserted.length === 0 && sel.start === sel.end) {
+        return;
+      }
+
+      const deleted = base.slice(sel.start, sel.end);
+      const nextCaret = sel.start + clamped.inserted.length;
+
+      doc.update((root, presence) => {
+        if (!root.content || typeof root.content.edit !== 'function') return;
+        root.content.edit(sel.start, sel.end, clamped.inserted);
+        const safeCaret = Math.max(0, Math.min(nextCaret, root.content.length));
+        presence.set({
+          selection: root.content.indexRangeToPosRange([safeCaret, safeCaret]),
+          selectionDirection: 'none',
+        });
+      });
+
+      const syncedText = doc.getRoot().content?.toString() ?? '';
+      const caret = Math.max(0, Math.min(nextCaret, syncedText.length));
+      const nextSel: SelectionRange = { start: caret, end: caret, direction: 'none' };
+
+      const scrollTop = ta.scrollTop;
+      const scrollLeft = ta.scrollLeft;
+      ta.value = syncedText;
+      if (document.activeElement === ta) {
+        ta.setSelectionRange(caret, caret, 'none');
+      }
+      ta.scrollTop = scrollTop;
+      ta.scrollLeft = scrollLeft;
+
+      lastSyncedTextRef.current = syncedText;
+      selectionRef.current = nextSel;
+      lastPresenceSelectionKeyRef.current = `${caret}:${caret}:none:${syncedText.length}`;
+
+      undoManagerRef.current.recordLocalEdit(sel.start, sel.end, deleted, clamped.inserted);
+      reportRoomCharCount(syncedText.length);
+      refreshUiState(syncedText, nextSel);
+    },
+    [commitLocalInput, doc, maxDocLength, refreshUiState, reportRoomCharCount, showLimitNotice],
   );
 
   const handleInput = useCallback(
@@ -450,15 +660,36 @@ export default function TextEditor({ docKey, apiKey, rpcAddr }: TextEditorProps)
           }
         }
 
+        const clamped = clampEditToMaxLength(
+          currentDocText.length,
+          targetFrom,
+          targetTo,
+          localEdit.inserted,
+          maxDocLength,
+        );
+
+        if (clamped.truncated) {
+          showLimitNotice();
+        }
+
+        if (clamped.inserted.length === 0 && targetFrom === targetTo) {
+          applyRemoteTextToDom(currentDocText, {
+            start: targetFrom,
+            end: targetFrom,
+            direction: 'none',
+          });
+          return;
+        }
+
         const deleted = currentDocText.slice(targetFrom, targetTo);
         const newCaret = Math.min(
-          targetFrom + localEdit.inserted.length,
-          currentDocText.length - (targetTo - targetFrom) + localEdit.inserted.length,
+          targetFrom + clamped.inserted.length,
+          currentDocText.length - (targetTo - targetFrom) + clamped.inserted.length,
         );
 
         doc.update((root, presence) => {
           if (!root.content || typeof root.content.edit !== 'function') return;
-          root.content.edit(targetFrom, targetTo, localEdit.inserted);
+          root.content.edit(targetFrom, targetTo, clamped.inserted);
           const safeCaret = Math.max(0, Math.min(newCaret, root.content.length));
           presence.set({
             selection: root.content.indexRangeToPosRange([safeCaret, safeCaret]),
@@ -467,10 +698,10 @@ export default function TextEditor({ docKey, apiKey, rpcAddr }: TextEditorProps)
         });
 
         const finalText = doc.getRoot().content?.toString() ?? '';
-        undoManagerRef.current.recordLocalEdit(targetFrom, targetTo, deleted, localEdit.inserted);
+        undoManagerRef.current.recordLocalEdit(targetFrom, targetTo, deleted, clamped.inserted);
+        reportRoomCharCount(finalText.length);
 
         if (finalText !== ta.value) {
-          // Remote changes arrived during composition: merge cleanly & place caret right after composed text
           const mergedSelection: SelectionRange = {
             start: Math.min(newCaret, finalText.length),
             end: Math.min(newCaret, finalText.length),
@@ -507,7 +738,7 @@ export default function TextEditor({ docKey, apiKey, rpcAddr }: TextEditorProps)
         refreshUiState(currentDocText, domSel);
       }
     },
-    [doc, applyRemoteTextToDom, refreshUiState],
+    [doc, maxDocLength, applyRemoteTextToDom, refreshUiState, reportRoomCharCount, showLimitNotice],
   );
 
   // Collaborative Undo / Redo (operates exclusively on local edits)
@@ -527,10 +758,28 @@ export default function TextEditor({ docKey, apiKey, rpcAddr }: TextEditorProps)
         return;
       }
 
+      const clamped = clampEditToMaxLength(
+        currentText.length,
+        step.from,
+        step.to,
+        step.replacement,
+        maxDocLength,
+      );
+      if (clamped.truncated) {
+        showLimitNotice();
+        if (clamped.inserted.length === 0 && step.from === step.to) {
+          setCanUndo(undoManagerRef.current.canUndo());
+          setCanRedo(undoManagerRef.current.canRedo());
+          return;
+        }
+      }
+
+      const targetCaret = clamped.truncated ? step.from + clamped.inserted.length : step.caretAfter;
+
       doc.update((root, presence) => {
         if (!root.content || typeof root.content.edit !== 'function') return;
-        root.content.edit(step.from, step.to, step.replacement);
-        const safeCaret = Math.max(0, Math.min(step.caretAfter, root.content.length));
+        root.content.edit(step.from, step.to, clamped.inserted);
+        const safeCaret = Math.max(0, Math.min(targetCaret, root.content.length));
         presence.set({
           selection: root.content.indexRangeToPosRange([safeCaret, safeCaret]),
           selectionDirection: 'none',
@@ -538,7 +787,7 @@ export default function TextEditor({ docKey, apiKey, rpcAddr }: TextEditorProps)
       });
 
       const nextText = doc.getRoot().content?.toString() ?? '';
-      const caret = Math.max(0, Math.min(step.caretAfter, nextText.length));
+      const caret = Math.max(0, Math.min(targetCaret, nextText.length));
       const nextSel: SelectionRange = { start: caret, end: caret, direction: 'none' };
 
       if (ta) {
@@ -555,9 +804,10 @@ export default function TextEditor({ docKey, apiKey, rpcAddr }: TextEditorProps)
       lastSyncedTextRef.current = nextText;
       selectionRef.current = nextSel;
       lastPresenceSelectionKeyRef.current = `${caret}:${caret}:none:${nextText.length}`;
+      reportRoomCharCount(nextText.length);
       refreshUiState(nextText, nextSel);
     },
-    [doc, refreshUiState],
+    [doc, maxDocLength, refreshUiState, reportRoomCharCount, showLimitNotice],
   );
 
   const handleKeyDown = useCallback(
@@ -631,14 +881,29 @@ export default function TextEditor({ docKey, apiKey, rpcAddr }: TextEditorProps)
     e.preventDefault();
     const cleaned = nameDraft.trim().slice(0, 24);
     if (!cleaned) {
-      setEditingName(false);
+      setNameDraft(identity.name);
       return;
     }
     const next: UserIdentity = { ...identity, name: cleaned };
     setIdentity(next);
+    setNameDraft(cleaned);
     saveSessionIdentity(next);
     updatePresenceIdentity(next);
-    setEditingName(false);
+  };
+
+  const handleCopyUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(window.location.href);
+    } catch {
+      const input = document.createElement('input');
+      input.value = window.location.href;
+      document.body.appendChild(input);
+      input.select();
+      document.execCommand('copy');
+      document.body.removeChild(input);
+    }
+    setCopiedUrl(true);
+    window.setTimeout(() => setCopiedUrl(false), 1800);
   };
 
   const handleCopyContent = async () => {
@@ -646,7 +911,10 @@ export default function TextEditor({ docKey, apiKey, rpcAddr }: TextEditorProps)
     try {
       await navigator.clipboard.writeText(content);
       setCopiedText(true);
-      window.setTimeout(() => setCopiedText(false), 1800);
+      window.setTimeout(() => {
+        setCopiedText(false);
+        setActivePopover('none');
+      }, 900);
     } catch {
       // Ignore clipboard failure
     }
@@ -663,210 +931,583 @@ export default function TextEditor({ docKey, apiKey, rpcAddr }: TextEditorProps)
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+    setActivePopover('none');
+  };
+
+  const handleDeleteDoc = async () => {
+    if (deleting) return;
+    setDeleting(true);
+    try {
+      await deleteDocument();
+      removeRecentDoc(docKey);
+      router.replace('/');
+    } catch {
+      setDeleting(false);
+      setConfirmingDelete(false);
+      showLimitNotice('문서 삭제 중 오류가 발생했어요. 잠시 후 다시 시도해 주세요.');
+    }
   };
 
   const isConnected = connection === StreamConnectionStatus.Connected;
   const userCount = Math.max(presences.length, doc ? 1 : 0);
+  const lengthRatio = maxDocLength > 0 ? metrics.charCount / maxDocLength : 0;
+  const isAtLengthLimit = metrics.charCount >= maxDocLength;
+  const isNearLengthLimit = !isAtLengthLimit && lengthRatio >= 0.9;
 
-  if (loading) {
+  // 1. Room Count Cap Exceeded Screen
+  if (roomLimitExceeded) {
     return (
-      <div className="mx-auto max-w-5xl">
-        <div className="mb-3 flex items-center justify-between">
-          <div className="h-7 w-52 animate-pulse rounded-full bg-gray-200 dark:bg-zinc-800" />
-          <div className="h-7 w-32 animate-pulse rounded-full bg-gray-200 dark:bg-zinc-800" />
+      <div className="flex flex-1 items-center justify-center p-5">
+        <div className="w-full max-w-md rounded-2xl border border-amber-200 bg-white p-6 text-center shadow-xs dark:border-amber-500/30 dark:bg-zinc-900">
+          <div className="mx-auto flex size-11 items-center justify-center rounded-2xl bg-amber-100 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 20 20"
+              className="size-5"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+            >
+              <path
+                d="M10 6.25v4.25m0 3.25h.01M3.4 15.5h13.2c1.1 0 1.8-1.18 1.25-2.13L11.25 2.1a1.44 1.44 0 00-2.5 0L2.15 13.37c-.55.95.15 2.13 1.25 2.13z"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </div>
+          <h1 className="mt-3.5 text-base font-bold text-slate-900 dark:text-zinc-100">
+            최대 문서 개수({maxDocCount}개)에 도달했어요
+          </h1>
+          <p className="mt-1.5 text-xs leading-relaxed text-slate-600 dark:text-zinc-400">
+            서버 보호를 위해 동시에 유지할 수 있는 문서는 최대 <strong>{maxDocCount}개</strong>로
+            제한되어 있어요. 현재 열려있는 방이나 기존 문서에 참여하거나, 사용하지 않는 문서를
+            삭제한 뒤 다시 만들어 주세요.
+          </p>
+          <div className="mt-5 flex items-center justify-center gap-2">
+            <Link
+              href="/"
+              className="inline-flex items-center rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-indigo-700"
+            >
+              열려있는 방 목록 보기
+            </Link>
+            <button
+              type="button"
+              onClick={retry}
+              className="inline-flex items-center rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
+            >
+              다시 확인
+            </button>
+          </div>
         </div>
-        <div className="h-[65vh] w-full animate-pulse rounded-2xl border border-gray-200 bg-white/60 dark:border-zinc-800 dark:bg-zinc-900/60" />
       </div>
     );
   }
 
-  if (error) {
+  // 2. Document Deleted Screen
+  if (isRemoved) {
     return (
-      <div className="mx-auto max-w-5xl">
-        <div className="rounded-2xl border border-red-200 bg-red-50 p-5 text-red-800 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300">
-          <p className="font-semibold">에디터 연결 중 오류가 발생했어요</p>
-          <p className="mt-1 text-sm">{error.message}</p>
-          <button
-            type="button"
-            onClick={retry}
-            className="mt-3 inline-flex items-center rounded-lg bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-700"
+      <div className="flex flex-1 items-center justify-center p-5">
+        <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 text-center shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+          <h1 className="text-base font-bold text-slate-900 dark:text-zinc-100">삭제된 문서예요</h1>
+          <p className="mt-1.5 text-xs text-slate-600 dark:text-zinc-400">
+            <code>{docKey}</code> 문서가 삭제되어 더 이상 편집할 수 없습니다.
+          </p>
+          <Link
+            href="/"
+            className="mt-4 inline-flex items-center rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-indigo-700"
           >
-            다시 연결 시도
-          </button>
+            방 목록으로 이동
+          </Link>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="mx-auto max-w-5xl">
-      {/* Top collaboration bar: connection, participants, editable self identity, editor actions */}
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <div
-            className={`inline-flex items-center gap-2 rounded-full px-3 py-1 text-xs font-medium ${
-              isConnected
-                ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/10 dark:text-emerald-300'
-                : 'bg-amber-50 text-amber-700 dark:bg-amber-500/10 dark:text-amber-300'
-            }`}
-          >
-            <span
-              className={`inline-block size-2 rounded-full ${
-                isConnected ? 'bg-emerald-500' : 'animate-pulse bg-amber-500'
-              }`}
-              aria-hidden="true"
-            />
-            <span>{isConnected ? `현재 ${userCount}명 편집 중` : '재연결 중…'}</span>
+    <div className="flex flex-1 flex-col">
+      {/* Unified Single-Row Top Bar (never wraps into multi-line buttons on mobile) */}
+      <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/90 backdrop-blur-md dark:border-zinc-800/80 dark:bg-zinc-900/90">
+        <div
+          ref={toolbarPopoverRef}
+          className="relative mx-auto flex h-13 max-w-5xl items-center justify-between gap-2 px-3 sm:px-5"
+        >
+          {/* Left: Back button + Live connection dot + Truncated room title */}
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <Link
+              href="/"
+              aria-label="방 목록으로 돌아가기"
+              title="방 목록으로 돌아가기"
+              className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-slate-200/80 bg-white text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/40 dark:border-zinc-700/80 dark:bg-zinc-800/80 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-white"
+            >
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 20 20"
+                className="size-4"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+              >
+                <path d="M12.25 4.75L7 10l5.25 5.25" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </Link>
+
+            <div className="flex min-w-0 items-center gap-2">
+              <span
+                className={`inline-block size-2 shrink-0 rounded-full ${
+                  loading
+                    ? 'animate-pulse bg-slate-300 dark:bg-zinc-600'
+                    : error || !isConnected || syncStatus === 'sync-failed'
+                      ? 'animate-pulse bg-amber-500'
+                      : syncStatus === 'syncing'
+                        ? 'bg-indigo-500'
+                        : 'bg-emerald-500'
+                }`}
+                title={
+                  !isConnected
+                    ? '재연결 중…'
+                    : syncStatus === 'syncing'
+                      ? '동기화 중…'
+                      : syncStatus === 'sync-failed'
+                        ? '동기화 재시도 중'
+                        : '실시간 동기화됨'
+                }
+              />
+              <h1 className="truncate text-sm font-semibold tracking-tight text-slate-900 sm:text-base dark:text-zinc-100">
+                {docKey}
+              </h1>
+              {!loading && !error && (
+                <span className="hidden text-xs text-slate-400 md:inline dark:text-zinc-500">
+                  {!isConnected
+                    ? '재연결 중…'
+                    : syncStatus === 'syncing'
+                      ? '저장 중…'
+                      : syncStatus === 'sync-failed'
+                        ? '동기화 지연'
+                        : '동기화됨'}
+                </span>
+              )}
+            </div>
           </div>
 
-          <span className="text-xs text-gray-500 dark:text-zinc-400">
-            {syncStatus === 'syncing'
-              ? '동기화 중…'
-              : syncStatus === 'sync-failed'
-                ? '동기화 지연 (재시도 중)'
-                : '실시간 동기화됨'}
-          </span>
+          {/* Right: Compact single-row control strip */}
+          <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
+            {/* Segmented Undo / Redo icon buttons */}
+            <div className="inline-flex items-center rounded-lg border border-slate-200/90 bg-slate-50/80 p-0.5 dark:border-zinc-700/80 dark:bg-zinc-800/70">
+              <button
+                type="button"
+                onClick={() => applyHistoryStep('undo')}
+                disabled={!canUndo || loading || Boolean(error)}
+                aria-label="실행 취소"
+                title="실행 취소 (Cmd/Ctrl+Z)"
+                className="inline-flex size-7 items-center justify-center rounded-md text-slate-700 transition hover:bg-white disabled:cursor-not-allowed disabled:opacity-35 dark:text-zinc-200 dark:hover:bg-zinc-700/70"
+              >
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 20 20"
+                  className="size-3.5"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                >
+                  <path
+                    d="M7.5 6.5L4 10l3.5 3.5M4.5 10H12a4 4 0 010 8h-1"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </button>
+              <button
+                type="button"
+                onClick={() => applyHistoryStep('redo')}
+                disabled={!canRedo || loading || Boolean(error)}
+                aria-label="다시 실행"
+                title="다시 실행 (Cmd/Ctrl+Shift+Z)"
+                className="inline-flex size-7 items-center justify-center rounded-md text-slate-700 transition hover:bg-white disabled:cursor-not-allowed disabled:opacity-35 dark:text-zinc-200 dark:hover:bg-zinc-700/70"
+              >
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 20 20"
+                  className="size-3.5"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                >
+                  <path
+                    d="M12.5 6.5L16 10l-3.5 3.5M15.5 10H8a4 4 0 000 8h1"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </button>
+            </div>
 
-          {/* Active participants list */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            {presences.map((peer) => {
-              const isMe = peer.clientID === clientID;
-              const name = peer.presence?.name || (isMe ? identity.name : '참여자');
-              const color = peer.presence?.color || (isMe ? identity.color : '#4f46e5');
+            {/* Participants & Self Profile Popover Trigger */}
+            <button
+              type="button"
+              onClick={() =>
+                setActivePopover((prev) => (prev === 'participants' ? 'none' : 'participants'))
+              }
+              disabled={loading || Boolean(error)}
+              aria-expanded={activePopover === 'participants'}
+              aria-label={`현재 참여자 ${userCount}명`}
+              title="참여자 목록 및 내 닉네임 변경"
+              className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2 text-xs font-semibold transition disabled:opacity-40 ${
+                activePopover === 'participants'
+                  ? 'border-indigo-400 bg-indigo-50 text-indigo-700 dark:border-indigo-500 dark:bg-indigo-500/15 dark:text-indigo-300'
+                  : 'border-slate-200/90 bg-white text-slate-700 hover:bg-slate-50 dark:border-zinc-700/80 dark:bg-zinc-800/80 dark:text-zinc-200 dark:hover:bg-zinc-800'
+              }`}
+            >
+              <span className="flex -space-x-1">
+                {(presences.length > 0
+                  ? presences.slice(0, 3)
+                  : [{ clientID: 'me', presence: { color: identity.color, name: identity.name } }]
+                ).map((peer) => (
+                  <span
+                    key={peer.clientID}
+                    className="inline-block size-2.5 rounded-full ring-1 ring-white dark:ring-zinc-900"
+                    style={{ backgroundColor: peer.presence?.color || identity.color }}
+                  />
+                ))}
+              </span>
+              <span className="tabular-nums">{userCount}</span>
+            </button>
 
-              if (isMe && editingName) {
-                return (
-                  <form key={peer.clientID} onSubmit={handleSaveName} className="inline-flex">
+            {/* Share Link Button (icon on mobile, icon + label on sm+) */}
+            <button
+              type="button"
+              onClick={handleCopyUrl}
+              aria-label="공유 링크 복사"
+              title="현재 방 링크 복사"
+              className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition sm:px-2.5 ${
+                copiedUrl
+                  ? 'border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-300'
+                  : 'border-slate-200/90 bg-white text-slate-700 hover:bg-slate-50 dark:border-zinc-700/80 dark:bg-zinc-800/80 dark:text-zinc-200 dark:hover:bg-zinc-800'
+              }`}
+            >
+              {copiedUrl ? (
+                <>
+                  <svg
+                    aria-hidden="true"
+                    viewBox="0 0 20 20"
+                    className="size-3.5"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                  >
+                    <path
+                      d="M4.5 10.5l3.5 3.5 7.5-8"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                  <span className="hidden sm:inline">복사됨</span>
+                </>
+              ) : (
+                <>
+                  <svg
+                    aria-hidden="true"
+                    viewBox="0 0 20 20"
+                    className="size-3.5"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.7"
+                  >
+                    <path
+                      d="M8.5 11.5l3-3m-4.25 4.75l-1.5 1.5a2.5 2.5 0 01-3.54-3.54l1.5-1.5m7.54-1.46l1.5-1.5a2.5 2.5 0 013.54 3.54l-1.5 1.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                  <span className="hidden sm:inline">링크 복사</span>
+                </>
+              )}
+            </button>
+
+            {/* More Actions Overflow Menu Trigger (⋯) */}
+            <button
+              type="button"
+              onClick={() => setActivePopover((prev) => (prev === 'menu' ? 'none' : 'menu'))}
+              disabled={loading || Boolean(error)}
+              aria-expanded={activePopover === 'menu'}
+              aria-label="문서 메뉴 열기"
+              title="문서 메뉴"
+              className={`inline-flex size-8 items-center justify-center rounded-lg border transition disabled:opacity-40 ${
+                activePopover === 'menu'
+                  ? 'border-indigo-400 bg-indigo-50 text-indigo-700 dark:border-indigo-500 dark:bg-indigo-500/15 dark:text-indigo-300'
+                  : 'border-slate-200/90 bg-white text-slate-700 hover:bg-slate-50 dark:border-zinc-700/80 dark:bg-zinc-800/80 dark:text-zinc-200 dark:hover:bg-zinc-800'
+              }`}
+            >
+              <svg aria-hidden="true" viewBox="0 0 20 20" className="size-4" fill="currentColor">
+                <circle cx="4.5" cy="10" r="1.4" />
+                <circle cx="10" cy="10" r="1.4" />
+                <circle cx="15.5" cy="10" r="1.4" />
+              </svg>
+            </button>
+          </div>
+
+          {/* Popover 1: Participants & Self Nickname Sheet */}
+          {activePopover === 'participants' && (
+            <div
+              role="dialog"
+              aria-label="참여자 및 내 표시 이름"
+              className="absolute top-full right-3 z-40 mt-1.5 w-72 max-w-[calc(100vw-1.5rem)] rounded-2xl border border-slate-200 bg-white p-3.5 shadow-lg sm:right-5 dark:border-zinc-700/90 dark:bg-zinc-900"
+            >
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-900 dark:text-zinc-100">
+                  현재 참여자 ({userCount}명)
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1 font-medium ${
+                    isConnected
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  <span
+                    className={`size-1.5 rounded-full ${
+                      isConnected ? 'bg-emerald-500' : 'animate-pulse bg-amber-500'
+                    }`}
+                  />
+                  {isConnected ? '실시간 연결됨' : '재연결 중'}
+                </span>
+              </div>
+
+              {/* My Nickname Editor */}
+              <form onSubmit={handleSaveName} className="mt-3">
+                <label
+                  htmlFor="collab-nickname-input"
+                  className="block text-[11px] font-medium text-slate-500 dark:text-zinc-400"
+                >
+                  내 표시 이름
+                </label>
+                <div className="mt-1 flex items-center gap-1.5">
+                  <div className="relative flex flex-1 items-center">
+                    <span
+                      className="pointer-events-none absolute left-2.5 inline-block size-2.5 rounded-full"
+                      style={{ backgroundColor: identity.color }}
+                    />
                     <input
-                      autoFocus
+                      id="collab-nickname-input"
+                      ref={nameInputRef}
                       value={nameDraft}
                       onChange={(e) => setNameDraft(e.target.value)}
-                      onBlur={handleSaveName}
                       maxLength={24}
-                      aria-label="내 닉네임 변경"
-                      className="w-28 rounded-full border border-indigo-400 bg-white px-2.5 py-0.5 text-xs text-gray-900 outline-none dark:bg-zinc-900 dark:text-zinc-100"
+                      className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pr-2.5 pl-7 text-xs text-slate-900 outline-none focus:border-indigo-500 focus:bg-white dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
                     />
-                  </form>
-                );
-              }
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={!nameDraft.trim() || nameDraft.trim() === identity.name}
+                    className="shrink-0 rounded-lg bg-indigo-600 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-700 disabled:opacity-40"
+                  >
+                    변경
+                  </button>
+                </div>
+              </form>
 
-              return isMe ? (
+              {/* Active Peer List */}
+              <ul className="mt-3 max-h-44 space-y-1 overflow-y-auto border-t border-slate-100 pt-2.5 dark:border-zinc-800">
+                {presences.map((peer) => {
+                  const isMe = peer.clientID === clientID;
+                  const peerName = peer.presence?.name || (isMe ? identity.name : '참여자');
+                  const peerColor = peer.presence?.color || (isMe ? identity.color : '#4f46e5');
+                  return (
+                    <li
+                      key={peer.clientID}
+                      className="flex items-center justify-between gap-2 rounded-lg px-2 py-1 text-xs text-slate-700 dark:text-zinc-200"
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span
+                          className="inline-block size-2.5 shrink-0 rounded-full"
+                          style={{ backgroundColor: peerColor }}
+                        />
+                        <span className="truncate font-medium">{peerName}</span>
+                      </span>
+                      {isMe && (
+                        <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 dark:bg-zinc-800 dark:text-zinc-400">
+                          나
+                        </span>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
+
+          {/* Popover 2: Overflow Document Actions Menu (⋯) */}
+          {activePopover === 'menu' && (
+            <div
+              role="menu"
+              aria-label="문서 작업 메뉴"
+              className="absolute top-full right-3 z-40 mt-1.5 w-56 max-w-[calc(100vw-1.5rem)] rounded-2xl border border-slate-200 bg-white p-1.5 shadow-lg sm:right-5 dark:border-zinc-700/90 dark:bg-zinc-900"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={handleCopyContent}
+                className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
+              >
+                <span>{copiedText ? '전체 내용 복사됨 ✓' : '전체 내용 복사'}</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={handleDownloadTxt}
+                className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
+              >
+                <span>.txt 파일로 저장</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setActivePopover('participants');
+                  window.setTimeout(() => nameInputRef.current?.focus(), 20);
+                }}
+                className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
+              >
+                <span>내 표시 이름 변경</span>
+              </button>
+
+              <div className="my-1 border-t border-slate-100 dark:border-zinc-800" />
+
+              {!confirmingDelete ? (
                 <button
-                  key={peer.clientID}
                   type="button"
-                  onClick={() => {
-                    setNameDraft(identity.name);
-                    setEditingName(true);
-                  }}
-                  title="클릭해서 내 표시 이름 변경"
-                  className="inline-flex items-center gap-1.5 rounded-full border border-gray-200 bg-white px-2.5 py-0.5 text-xs font-medium text-gray-700 transition hover:border-indigo-300 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                  role="menuitem"
+                  onClick={() => setConfirmingDelete(true)}
+                  className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs font-medium text-rose-600 transition hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/10"
                 >
-                  <span
-                    className="inline-block size-2 rounded-full"
-                    style={{ backgroundColor: color }}
-                  />
-                  <span>{name}</span>
-                  <span className="text-[10px] text-gray-400 dark:text-zinc-500">(나)</span>
+                  <span>문서 삭제</span>
                 </button>
               ) : (
-                <span
-                  key={peer.clientID}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-gray-200 bg-white/80 px-2.5 py-0.5 text-xs text-gray-600 dark:border-zinc-800 dark:bg-zinc-900/80 dark:text-zinc-300"
-                >
-                  <span
-                    className="inline-block size-2 rounded-full"
-                    style={{ backgroundColor: color }}
-                  />
-                  <span>{name}</span>
-                </span>
-              );
-            })}
+                <div className="rounded-xl bg-rose-50/80 p-2.5 dark:bg-rose-500/10">
+                  <p className="text-[11px] font-medium text-rose-800 dark:text-rose-200">
+                    이 문서를 영구 삭제할까요?
+                  </p>
+                  <div className="mt-2 flex items-center justify-end gap-1.5">
+                    <button
+                      type="button"
+                      disabled={deleting}
+                      onClick={() => setConfirmingDelete(false)}
+                      className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
+                    >
+                      취소
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deleting}
+                      onClick={handleDeleteDoc}
+                      className="rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                    >
+                      {deleting ? '삭제 중…' : '삭제'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </header>
+
+      {/* Main Editor Body */}
+      {loading ? (
+        <div className="mx-auto flex w-full max-w-5xl flex-1 flex-col p-3 sm:px-5 sm:py-4">
+          <div className="flex-1 animate-pulse rounded-2xl border border-slate-200/80 bg-white/70 dark:border-zinc-800 dark:bg-zinc-900/60" />
+        </div>
+      ) : error ? (
+        <div className="mx-auto w-full max-w-5xl p-4 sm:px-5 sm:py-6">
+          <div className="rounded-2xl border border-red-200 bg-red-50 p-5 text-red-800 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300">
+            <p className="text-sm font-semibold">에디터 연결 중 오류가 발생했어요</p>
+            <p className="mt-1 text-xs leading-relaxed">{error.message}</p>
+            <button
+              type="button"
+              onClick={retry}
+              className="mt-3 inline-flex items-center rounded-xl bg-red-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-red-700"
+            >
+              다시 연결 시도
+            </button>
           </div>
         </div>
+      ) : (
+        <div className="mx-auto flex w-full max-w-5xl flex-1 flex-col sm:px-5 sm:py-4">
+          <div className="relative flex flex-1 flex-col border-b border-slate-200/80 bg-white sm:rounded-2xl sm:border sm:shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+            {/* Editor Canvas (no padding on relative wrapper so RemoteCursorsOverlay inset-0 aligns 1:1 with textarea) */}
+            <div className="relative flex flex-1 flex-col">
+              <RemoteCursorsOverlay
+                textareaRef={textareaRef}
+                text={mirrorText}
+                cursors={remoteCursors}
+                scrollVersion={scrollVersion}
+              />
+              <textarea
+                ref={textareaRef}
+                aria-label="실시간 협업 텍스트 에디터"
+                className="relative z-10 min-h-[calc(100dvh-7.5rem)] w-full flex-1 resize-none border-0 bg-transparent p-4 text-base leading-7 text-slate-900 placeholder-slate-400 outline-none focus:outline-none sm:min-h-[68vh] sm:p-6 dark:text-zinc-100 dark:placeholder-zinc-500"
+                placeholder="여기에 자유롭게 작성해 보세요. 링크를 공유하면 여러 기기에서 커서 깨짐 없이 동시에 편집할 수 있어요."
+                onInput={handleInput}
+                onPaste={handlePaste}
+                onCompositionStart={handleCompositionStart}
+                onCompositionEnd={handleCompositionEnd}
+                onKeyDown={handleKeyDown}
+                onSelect={syncSelectionFromDom}
+                onKeyUp={syncSelectionFromDom}
+                onMouseUp={syncSelectionFromDom}
+                onFocus={syncSelectionFromDom}
+                onScroll={handleScroll}
+                spellCheck={false}
+              />
+            </div>
 
-        {/* Utility actions */}
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => applyHistoryStep('undo')}
-            disabled={!canUndo}
-            title="실행 취소 (Cmd/Ctrl+Z)"
-            className="rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-xs font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-          >
-            실행 취소
-          </button>
-          <button
-            type="button"
-            onClick={() => applyHistoryStep('redo')}
-            disabled={!canRedo}
-            title="다시 실행 (Cmd/Ctrl+Shift+Z)"
-            className="rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-xs font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-          >
-            다시 실행
-          </button>
-          <button
-            type="button"
-            onClick={handleCopyContent}
-            className="rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-xs font-medium text-gray-700 transition hover:bg-gray-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-          >
-            {copiedText ? '내용 복사됨' : '내용 복사'}
-          </button>
-          <button
-            type="button"
-            onClick={handleDownloadTxt}
-            className="rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-xs font-medium text-gray-700 transition hover:bg-gray-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-          >
-            .txt 저장
-          </button>
-        </div>
-      </div>
-
-      {/* Main editor surface */}
-      <div className="rounded-2xl border border-gray-200 bg-white p-3 shadow-sm sm:p-4 dark:border-zinc-800 dark:bg-zinc-900">
-        <div className="relative">
-          <RemoteCursorsOverlay
-            textareaRef={textareaRef}
-            text={mirrorText}
-            cursors={remoteCursors}
-            scrollVersion={scrollVersion}
-          />
-          <textarea
-            ref={textareaRef}
-            aria-label="실시간 협업 텍스트 에디터"
-            className="relative z-10 h-[65vh] w-full resize-none border-0 bg-transparent p-2 text-base leading-7 text-gray-900 placeholder-gray-400 outline-none focus:outline-none dark:text-zinc-100 dark:placeholder-zinc-500"
-            placeholder="여기에 자유롭게 메모를 남겨 보세요. 여러 탭이나 브라우저에서 동시에 입력해도 내용이 깨지지 않고 커서 위치가 유지돼요."
-            onInput={handleInput}
-            onCompositionStart={handleCompositionStart}
-            onCompositionEnd={handleCompositionEnd}
-            onKeyDown={handleKeyDown}
-            onSelect={syncSelectionFromDom}
-            onKeyUp={syncSelectionFromDom}
-            onMouseUp={syncSelectionFromDom}
-            onFocus={syncSelectionFromDom}
-            onScroll={handleScroll}
-            spellCheck={false}
-          />
-        </div>
-
-        {/* Footer status bar: cursor line/column, selection count, document counts */}
-        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-gray-100 pt-2 text-[11px] text-gray-500 select-none dark:border-zinc-800 dark:text-zinc-400">
-          <div className="flex items-center gap-3">
-            <span>
-              줄 {metrics.line.toLocaleString()}, 열 {metrics.column.toLocaleString()}
-            </span>
-            {metrics.selectedLength > 0 && (
-              <span className="font-medium text-indigo-600 dark:text-indigo-400">
-                {metrics.selectedLength.toLocaleString()}자 선택됨
-              </span>
+            {/* Floating Length Limit Toast */}
+            {limitToast && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="pointer-events-none absolute right-3 bottom-11 left-3 z-30 flex justify-center"
+              >
+                <div className="rounded-full border border-amber-300/80 bg-amber-50/95 px-3.5 py-1.5 text-xs font-medium text-amber-900 shadow-sm backdrop-blur-xs dark:border-amber-500/30 dark:bg-zinc-800/95 dark:text-amber-200">
+                  {limitToast}
+                </div>
+              </div>
             )}
-          </div>
-          <div className="flex items-center gap-3">
-            <span>{metrics.lineCount.toLocaleString()}줄</span>
-            <span>{metrics.wordCount.toLocaleString()}단어</span>
-            <span>{metrics.charCount.toLocaleString()}자</span>
+
+            {/* Compact Single-Line Footer Status Bar */}
+            <footer className="flex items-center justify-between gap-2 border-t border-slate-100 px-3.5 py-2 text-[11px] text-slate-500 tabular-nums select-none sm:px-5 dark:border-zinc-800/90 dark:text-zinc-400">
+              <div className="flex min-w-0 items-center gap-2.5 truncate">
+                <span>
+                  줄 {metrics.line.toLocaleString()}, 열 {metrics.column.toLocaleString()}
+                </span>
+                {metrics.selectedLength > 0 && (
+                  <span className="font-medium text-indigo-600 dark:text-indigo-400">
+                    {metrics.selectedLength.toLocaleString()}자 선택
+                  </span>
+                )}
+              </div>
+
+              <div className="flex shrink-0 items-center gap-2.5">
+                <span className="hidden sm:inline">{metrics.lineCount.toLocaleString()}줄</span>
+                <span className="hidden sm:inline">{metrics.wordCount.toLocaleString()}단어</span>
+                <span
+                  className={
+                    isAtLengthLimit
+                      ? 'font-semibold text-rose-600 dark:text-rose-400'
+                      : isNearLengthLimit
+                        ? 'font-medium text-amber-600 dark:text-amber-400'
+                        : ''
+                  }
+                  title={`문서 최대 길이: ${maxDocLength.toLocaleString()}자`}
+                >
+                  {metrics.charCount.toLocaleString()} / {maxDocLength.toLocaleString()}자
+                </span>
+              </div>
+            </footer>
           </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }
